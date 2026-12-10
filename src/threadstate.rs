@@ -56,8 +56,22 @@ pub const DEFAULT_IDLE_THREAD_TIMEOUT_SECS: u64 = 300;
 /// How often (in zone time) the idle purge looks for idle threads.
 const IDLE_SWEEP_INTERVAL_NS: u64 = 60 * 1_000_000_000;
 
-/// A parked thread that was active for at least this long is protected (see [`ParkedThread`]).
+/// A thread that was active for at least this long is protected (see [`is_protected`]).
 const PROTECTED_LIFETIME_NS: u64 = 1_000_000_000;
+
+/// Least zone time between two warnings about a zone's live table hitting its cap.
+const LIVE_CAP_WARN_INTERVAL_NS: u64 = 60 * 1_000_000_000;
+
+/// Whether a thread is likely alive and worth keeping when a cap must drop threads: it came
+/// from the zone snapshot (`first_seen_ts` 0), has children, or was active for at least
+/// `PROTECTED_LIFETIME_NS`. Short-lived processes that never forked, such as a flood of
+/// `/bin/true`, are not, so the caps drop them first and a flood mostly pushes out its own
+/// churn rather than an idle shell or service.
+fn is_protected(has_children: bool, first_seen_ts: u64, last_activity_ts: u64) -> bool {
+    has_children
+        || first_seen_ts == 0
+        || last_activity_ts.saturating_sub(first_seen_ts) >= PROTECTED_LIFETIME_NS
+}
 
 /// Most threads a zone's live table holds, whatever the zone sends: a zone that forks
 /// faster than the idle purge or its exit events clear threads can't grow it further. Past
@@ -142,10 +156,13 @@ pub struct ZoneInfo {
     max_parked: usize,
     /// Zone time each thread was first seen; 0 for threads from the zone snapshot.
     first_seen_ts: HashMap<u64, u64>,
-    /// Most threads in `seen_threadsnaps` (see [`MAX_LIVE_THREADS_PER_ZONE`]), and whether
-    /// hitting it has been logged as a warning yet.
+    /// Most threads in `seen_threadsnaps` (see [`MAX_LIVE_THREADS_PER_ZONE`]); threads the
+    /// cap dropped since its last warning, and the zone time of the next allowed warning.
     max_live: usize,
-    live_cap_warned: bool,
+    /// Zone time of the zone's latest event.
+    last_event_ts: u64,
+    live_dropped_unwarned: usize,
+    next_live_cap_warn_ts: u64,
 }
 
 impl ZoneInfo {
@@ -2863,6 +2880,7 @@ impl ZoneInfo {
         }
 
         let now = event.timestamp;
+        self.last_event_ts = now;
         self.last_activity_ts.insert(event.thread_id, now);
         self.first_seen_ts.entry(event.thread_id).or_insert(now);
         // Exited threads leave the table without passing through here, so their activity
@@ -2908,10 +2926,11 @@ impl ZoneInfo {
 
     /// Drops threads from the live table for good until at most `limit` remain. The thread of
     /// the event being processed (`current_tid`) stays, with its process leader and parents up
-    /// the tree, since rules read them for that event. Of the rest, threads without children
-    /// go first, least recently active first. A dropped thread's later events have no process
-    /// context until it forks or execs. Returns how many threads were dropped.
-    fn trim_live_threads(&mut self, limit: usize, current_tid: Option<u64>) -> usize {
+    /// the tree, since rules read them for that event. Of the rest, unprotected threads go
+    /// first (see [`is_protected`]), then protected ones; within each, threads without
+    /// children first, then least recently active first. A dropped thread's later events have no process context until it forks or execs.
+    /// `now` is the zone time, for rate-limiting the warning. Returns how many were dropped.
+    fn trim_live_threads(&mut self, limit: usize, current_tid: Option<u64>, now: u64) -> usize {
         let excess = self.seen_threadsnaps.len().saturating_sub(limit);
         if excess == 0 {
             return 0;
@@ -2922,31 +2941,41 @@ impl ZoneInfo {
             .values()
             .filter_map(|t| t.ptid)
             .collect();
-        let mut order: Vec<(bool, u64, u64)> = self
+        // Unprotected first, then protected; within each, threads without children first.
+        let mut order: Vec<(bool, bool, u64, u64)> = self
             .seen_threadsnaps
             .keys()
             .filter(|tid| !keep.contains(tid))
             .map(|&tid| {
                 let last = self.last_activity_ts.get(&tid).copied().unwrap_or(0);
-                (parents.contains(&tid), last, tid)
+                // No first-seen time: a thread created by another's fork that never sent an
+                // event of its own, so not long-lived as far as we know.
+                let first_seen = self.first_seen_ts.get(&tid).copied().unwrap_or(u64::MAX);
+                let has_children = parents.contains(&tid);
+                let protected = is_protected(has_children, first_seen, last);
+                (protected, has_children, last, tid)
             })
             .collect();
         order.sort_unstable();
         let mut dropped = 0;
-        for (_, _, tid) in order.into_iter().take(excess) {
+        for (_, _, _, tid) in order.into_iter().take(excess) {
             self.seen_threadsnaps.remove(&tid);
             self.last_activity_ts.remove(&tid);
             self.first_seen_ts.remove(&tid);
             self.dropped_fds_by_thread.remove(&tid);
             dropped += 1;
         }
-        if !self.live_cap_warned {
-            self.live_cap_warned = true;
+        // A zone this far over normal sizes is worth seeing every time, at a capped rate.
+        self.live_dropped_unwarned += dropped;
+        if now >= self.next_live_cap_warn_ts {
+            self.next_live_cap_warn_ts = now.saturating_add(LIVE_CAP_WARN_INTERVAL_NS);
             warn!(
-                "zone thread table over its cap of {}: dropped the {dropped} least recently active threads; \
-                 their later events lack process context until they fork or exec",
-                self.max_live
+                "zone thread table over its cap of {}: dropped {} threads since the last warning \
+                 (short-lived and least recently active first); their later events lack process \
+                 context until they fork or exec",
+                self.max_live, self.live_dropped_unwarned
             );
+            self.live_dropped_unwarned = 0;
         } else {
             debug!("zone thread table: over the cap, dropped {dropped} threads");
         }
@@ -3055,8 +3084,7 @@ impl ZoneInfo {
                     .get(tid)
                     .copied()
                     .unwrap_or(first_seen_ts);
-                let protected = parents.contains(tid)
-                    || last.saturating_sub(first_seen_ts) >= PROTECTED_LIFETIME_NS;
+                let protected = is_protected(parents.contains(tid), first_seen_ts, last);
                 self.parked_threads.insert(
                     *tid,
                     ParkedThread {
@@ -3555,7 +3583,8 @@ impl ThreadState {
         let level = Self::fair_level(counts, trim_target(self.max_live_total));
         for (zone_id, zinfo) in self.zone_info.iter_mut() {
             let keep = current.and_then(|(id, tid)| (id == zone_id).then_some(tid));
-            zinfo.trim_live_threads(level, keep);
+            let now = zinfo.last_event_ts;
+            zinfo.trim_live_threads(level, keep, now);
         }
         warn!(
             "{total} threads across zones, over the cap of {}; trimmed each zone to {level}",
@@ -3586,7 +3615,7 @@ impl ThreadState {
         );
         // The snapshot comes from the zone, so it is held to the same caps.
         if let Some(zinfo) = self.zone_info.get_mut(&snap.zone_id) {
-            zinfo.trim_live_threads(zinfo.max_live, None);
+            zinfo.trim_live_threads(zinfo.max_live, None, 0);
         }
         self.cap_live_threads_total(None);
     }
@@ -3790,7 +3819,11 @@ impl ThreadState {
         // Hard caps on the live table, whatever the zone sends.
         let grew = zinfo.seen_threadsnaps.len() > threads_before;
         if zinfo.seen_threadsnaps.len() > zinfo.max_live {
-            zinfo.trim_live_threads(trim_target(zinfo.max_live), Some(event.thread_id));
+            zinfo.trim_live_threads(
+                trim_target(zinfo.max_live),
+                Some(event.thread_id),
+                event.timestamp,
+            );
         }
         if parked {
             self.cap_parked_threads_total();
@@ -5758,6 +5791,41 @@ mod tests {
             assert!(state.with_threadinfo("z", &1, |_| Some(())).is_some());
             // The newest child is the most recently active, so it is kept.
             assert!(state.with_threadinfo("z", &1_999, |_| Some(())).is_some());
+        }
+    }
+
+    // The side of the cap a zone can abuse: a flood of short-lived children must push out its
+    // own churn, not an idle shell from the snapshot or a long-lived process started later.
+    #[test]
+    fn a_fork_flood_does_not_push_out_quiet_long_lived_processes() {
+        let mut state = ThreadState::with_idle_thread_timeout(0).with_live_limits(64, 10_000);
+        zone_named(
+            &mut state,
+            "z",
+            vec![thread(1, 1, 0, "/sbin/init"), thread(40, 40, 1, "/bin/sh")],
+        );
+        // 70 starts after the snapshot, runs for 2 s, then goes quiet.
+        let mut fork = fork_child_event(70, 1, 70, SEC);
+        fork.zone_id = "z".to_string();
+        state.process_event(&fork).unwrap();
+        state
+            .process_event(&quiet_event_in("z", 70, 3 * SEC))
+            .unwrap();
+        // Then shell 50 floods: 1,000 children that never do anything else.
+        let mut fork = fork_child_event(50, 1, 50, 4 * SEC);
+        fork.zone_id = "z".to_string();
+        state.process_event(&fork).unwrap();
+        for (i, child) in (1_000..2_000u64).enumerate() {
+            let mut fork = fork_child_event(child, 50, child as i64, 5 * SEC + i as u64);
+            fork.zone_id = "z".to_string();
+            state.process_event(&fork).unwrap();
+        }
+        assert!(live_in(&state, "z") <= 64);
+        for tid in [40, 70] {
+            assert!(
+                state.with_threadinfo("z", &tid, |_| Some(())).is_some(),
+                "{tid} survived the flood"
+            );
         }
     }
 

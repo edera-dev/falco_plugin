@@ -99,12 +99,26 @@ change 4), so the plugin no longer sends one. Instead:
     clear threads, or sends an oversized snapshot.
   - Past a cap, the table is trimmed to 7/8 of it, so a zone that keeps forking
     pays for a trim once per 1/8 of the cap, not on every event.
-  - What goes first: threads without children, least recently active first.
-    The thread of the event being processed stays, with its process leader and
-    parents. Past the node-wide cap, the zones with the most threads give up
-    threads first (the same sharing as the parked cap); a quiet zone keeps its
-    own.
+  - What goes first: unprotected threads (the same rule as the parked cap: not
+    from the snapshot, no children, active for under 1 s), then protected ones;
+    within each, threads without children first, then least recently active
+    first. So a flood of short-lived children mostly pushes out its own churn,
+    not an idle shell or service. The thread of the event being processed stays,
+    with its process leader and parents. Past the node-wide cap, the zones with
+    the most threads give up threads first (the same sharing as the parked cap);
+    a quiet zone keeps its own.
   - Dropped threads are gone for good (not parked), so the caps bound memory.
+  - Each time a zone hits its cap, the plugin logs a warning (at most once a
+    minute of zone time per zone, with the count dropped since the last one):
+    a zone with this many live threads is itself worth seeing.
+  - **What a cap can't prevent.** Any fixed cap can be gamed from inside the
+    zone: a process that stays unprotected (no children, quiet) can be pushed
+    out by a flood and then act with no process context. Refusing new entries
+    instead would leave the flood's newest processes without context. A cap
+    bounds memory at the cost of context for some events; the ordering above
+    and the warning make that cost fall on the flood and make it visible. A
+    possible follow-up is a field marking events from threads a cap dropped, so
+    a rule can alert on them.
 
 ### 3. Children move to the reaper on exit
 
