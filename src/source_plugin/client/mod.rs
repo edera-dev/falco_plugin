@@ -215,19 +215,19 @@ impl Client {
             //
             // By the time falco has finished plugin init and we see zones, the map we scan to get this
             // info should be there.
-            //
-            // The mirrored set is added to our default set rather than sent alone; see
-            // `mirror_mode_syscalls`.
-            let res = enabled_syscalls::read_enabled_syscalls().ok();
+            let res: Option<Vec<u32>> = enabled_syscalls::read_enabled_syscalls()
+                .ok()
+                .map(|syscalls| syscalls.into_iter().collect());
 
             if res.is_none() {
-                // if we failed to read the map, fall back on our default set
+                // if we failed to read the map, fall back on None and the default set will be used
                 warn!(
                     "could not read falco's enabled syscalls eBPF map, is the modern eBPF host driver enabled?"
                 )
             }
-            let mirrored = enabled_syscalls::mirror_mode_syscalls(res);
-            if !SEND_SYSCALL_LISTS {
+            if let Some(mirrored) = &res
+                && !SEND_SYSCALL_LISTS
+            {
                 warn!(
                     "mirror_host_syscalls: read {} syscalls from Falco's map but not sending them to zone {}: \
                      zones currently stop reporting events when given a syscall list (protect zone bug), \
@@ -236,7 +236,7 @@ impl Client {
                     zone_id
                 );
             }
-            Some(mirrored)
+            res
         } else {
             // Send no list: zones then use their own default set. Sending a list makes some
             // zones stop reporting events (seen on Protect 1.13.5; see
@@ -422,7 +422,7 @@ mod tests {
     // a zone given any list stops reporting events.
     #[test]
     fn released_daemons_see_no_syscall_list() {
-        for syscalls in [Vec::new(), enabled_syscalls::default_zone_syscalls()] {
+        for syscalls in [Vec::new(), vec![1, 2, 3]] {
             let update = update_of(Client::syscall_stream_request("zone", syscalls));
             let legacy = LegacyUpdate::decode(update.encode_to_vec().as_slice()).unwrap();
             assert!(legacy.enabled_syscalls.is_empty());
@@ -443,7 +443,7 @@ mod tests {
             ))
         );
 
-        let mirrored = enabled_syscalls::mirror_mode_syscalls(None);
+        let mirrored = vec![1, 2, 3];
         let update = update_of(Client::syscall_stream_request("zone", mirrored.clone()));
         assert_eq!(
             update.source,
@@ -458,8 +458,7 @@ mod tests {
     // Stop-gap: no list reaches a zone, not even mirror mode's, while SEND_SYSCALL_LISTS is off.
     #[test]
     fn no_syscall_list_is_sent_while_lists_are_off() {
-        let mirrored = enabled_syscalls::mirror_mode_syscalls(None);
-        assert!(!mirrored.is_empty());
+        let mirrored = vec![1, 2, 3];
         for requested in [None, Some(Vec::new()), Some(mirrored)] {
             let sent = syscalls_to_send(requested);
             assert!(sent.is_empty());

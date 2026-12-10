@@ -45,10 +45,6 @@ const PPM_CL_CLONE_NEWUSER: u32 = 1 << 20;
 #[derive(Debug, Display)]
 pub enum ProcessingError {
     ZoneCPUHotplug(String),
-    /// An event came from a thread the table no longer has, in a zone where the idle purge
-    /// has dropped threads for good. The zone's stream should be reconnected for a fresh
-    /// thread snapshot, which brings back every live process.
-    ZoneThreadsForgotten(String),
 }
 
 impl std::error::Error for ProcessingError {}
@@ -63,9 +59,17 @@ const IDLE_SWEEP_INTERVAL_NS: u64 = 60 * 1_000_000_000;
 /// A parked thread that was active for at least this long is protected (see [`ParkedThread`]).
 const PROTECTED_LIFETIME_NS: u64 = 1_000_000_000;
 
-/// Least zone time between two snapshot refreshes of the same zone, asked for when a forgotten
-/// thread turns out to be alive (see [`ProcessingError::ZoneThreadsForgotten`]).
-const RESNAPSHOT_MIN_INTERVAL_NS: u64 = 300 * 1_000_000_000;
+/// Most threads a zone's live table holds, whatever the zone sends: a zone that forks
+/// faster than the idle purge or its exit events clear threads can't grow it further. Past
+/// this, the least recently active threads are dropped for good (see
+/// [`ZoneInfo::trim_live_threads`]). A thread entry costs about 3.5 KB, so a zone at this cap
+/// holds about 57 MB.
+const MAX_LIVE_THREADS_PER_ZONE: usize = 16_384;
+
+/// Most live threads across all zones together (about 230 MB), so many zones each under
+/// their own cap can't add up to more. Past this, the zones with the most threads give up
+/// threads first (see [`ThreadState::cap_live_threads_total`]).
+const MAX_LIVE_THREADS_TOTAL: usize = 65_536;
 
 /// Most idle threads a zone keeps parked (restorable) after the idle purge; past this, the
 /// threads parked longest are dropped for good. A thread entry costs about 3.5 KB, so a
@@ -84,9 +88,9 @@ pub struct ThreadState {
     /// Parked-thread caps: per zone, and across all zones.
     max_parked_per_zone: usize,
     max_parked_total: usize,
-    /// Zone time of the last snapshot refresh asked for, per zone. Kept here because a
-    /// refresh replaces the zone's `ZoneInfo`.
-    last_resnapshot_ts: HashMap<String, u64>,
+    /// Live-table caps: per zone, and across all zones.
+    max_live_per_zone: usize,
+    max_live_total: usize,
 }
 
 /// A thread the idle purge took out of the table.
@@ -126,6 +130,7 @@ pub struct ZoneInfo {
     /// Idle purge (fallback cleanup for zones that never report process exits):
     /// timeout in ns (0 = off), whether this zone has sent a process exit, zone time of each
     /// thread's last event (or of the sweep that first saw it), and when to sweep next.
+    /// Activity is tracked in every zone: the live-table cap uses it too.
     idle_timeout_ns: u64,
     saw_exit_event: bool,
     last_activity_ts: HashMap<u64, u64>,
@@ -137,8 +142,10 @@ pub struct ZoneInfo {
     max_parked: usize,
     /// Zone time each thread was first seen; 0 for threads from the zone snapshot.
     first_seen_ts: HashMap<u64, u64>,
-    /// Whether a cap has dropped a parked thread for good since the last snapshot.
-    forgot_threads: bool,
+    /// Most threads in `seen_threadsnaps` (see [`MAX_LIVE_THREADS_PER_ZONE`]), and whether
+    /// hitting it has been logged as a warning yet.
+    max_live: usize,
+    live_cap_warned: bool,
 }
 
 impl ZoneInfo {
@@ -2852,21 +2859,98 @@ impl ZoneInfo {
         ) && !self.saw_exit_event
         {
             self.saw_exit_event = true;
-            self.last_activity_ts = HashMap::new();
             debug!("zone reports process exits; idle thread purge off for this zone");
-        }
-        if self.idle_timeout_ns == 0 || self.saw_exit_event {
-            return false;
         }
 
         let now = event.timestamp;
         self.last_activity_ts.insert(event.thread_id, now);
         self.first_seen_ts.entry(event.thread_id).or_insert(now);
+        // Exited threads leave the table without passing through here, so their activity
+        // entries are cleared on each sweep, or sooner if they pile up between sweeps.
         if now < self.next_idle_sweep_ts {
+            if self.last_activity_ts.len() > 2 * self.max_live.max(1024) {
+                self.forget_activity_of_gone_threads();
+            }
             return false;
         }
         self.next_idle_sweep_ts = now.saturating_add(IDLE_SWEEP_INTERVAL_NS);
+        if self.idle_timeout_ns == 0 || self.saw_exit_event {
+            self.forget_activity_of_gone_threads();
+            return false;
+        }
         !self.purge_idle_threads(now, event.thread_id).is_empty()
+    }
+
+    /// `tids` plus, transitively, the process leaders and parents of those in the table.
+    fn with_ancestors(&self, mut tids: HashSet<u64>) -> HashSet<u64> {
+        let mut pending: Vec<u64> = tids.iter().copied().collect();
+        while let Some(tid) = pending.pop() {
+            let Some(tinfo) = self.seen_threadsnaps.get(&tid) else {
+                continue;
+            };
+            for related in [tinfo.ptid, tinfo.pid].into_iter().flatten() {
+                if self.seen_threadsnaps.contains_key(&related) && tids.insert(related) {
+                    pending.push(related);
+                }
+            }
+        }
+        tids
+    }
+
+    /// Clears the activity bookkeeping of threads no longer in the table.
+    fn forget_activity_of_gone_threads(&mut self) {
+        let threads = &self.seen_threadsnaps;
+        self.last_activity_ts
+            .retain(|tid, _| threads.contains_key(tid));
+        self.first_seen_ts
+            .retain(|tid, _| threads.contains_key(tid));
+    }
+
+    /// Drops threads from the live table for good until at most `limit` remain. The thread of
+    /// the event being processed (`current_tid`) stays, with its process leader and parents up
+    /// the tree, since rules read them for that event. Of the rest, threads without children
+    /// go first, least recently active first. A dropped thread's later events have no process
+    /// context until it forks or execs. Returns how many threads were dropped.
+    fn trim_live_threads(&mut self, limit: usize, current_tid: Option<u64>) -> usize {
+        let excess = self.seen_threadsnaps.len().saturating_sub(limit);
+        if excess == 0 {
+            return 0;
+        }
+        let keep = self.with_ancestors(current_tid.into_iter().collect());
+        let parents: HashSet<u64> = self
+            .seen_threadsnaps
+            .values()
+            .filter_map(|t| t.ptid)
+            .collect();
+        let mut order: Vec<(bool, u64, u64)> = self
+            .seen_threadsnaps
+            .keys()
+            .filter(|tid| !keep.contains(tid))
+            .map(|&tid| {
+                let last = self.last_activity_ts.get(&tid).copied().unwrap_or(0);
+                (parents.contains(&tid), last, tid)
+            })
+            .collect();
+        order.sort_unstable();
+        let mut dropped = 0;
+        for (_, _, tid) in order.into_iter().take(excess) {
+            self.seen_threadsnaps.remove(&tid);
+            self.last_activity_ts.remove(&tid);
+            self.first_seen_ts.remove(&tid);
+            self.dropped_fds_by_thread.remove(&tid);
+            dropped += 1;
+        }
+        if !self.live_cap_warned {
+            self.live_cap_warned = true;
+            warn!(
+                "zone thread table over its cap of {}: dropped the {dropped} least recently active threads; \
+                 their later events lack process context until they fork or exec",
+                self.max_live
+            );
+        } else {
+            debug!("zone thread table: over the cap, dropped {dropped} threads");
+        }
+        dropped
     }
 
     /// Drops parked threads for good until at most `limit` remain: unprotected ones first,
@@ -2887,7 +2971,6 @@ impl ZoneInfo {
             self.parked_threads.remove(&tid);
             dropped_protected += usize::from(protected);
         }
-        self.forgot_threads = true;
         if dropped_protected > 0 {
             debug!(
                 "idle thread purge: over the parked cap of {limit}, dropped {dropped_protected} protected threads"
@@ -2934,7 +3017,7 @@ impl ZoneInfo {
         let threads = &self.seen_threadsnaps;
 
         // Active threads, then (transitively) their parents and process leaders.
-        let mut keep: HashSet<u64> = self
+        let active: HashSet<u64> = self
             .last_activity_ts
             .iter()
             .filter(|&(&tid, &last)| {
@@ -2943,17 +3026,8 @@ impl ZoneInfo {
             })
             .map(|(&tid, _)| tid)
             .collect();
-        let mut pending: Vec<u64> = keep.iter().copied().collect();
-        while let Some(tid) = pending.pop() {
-            let Some(tinfo) = threads.get(&tid) else {
-                continue;
-            };
-            for related in [tinfo.ptid, tinfo.pid].into_iter().flatten() {
-                if threads.contains_key(&related) && keep.insert(related) {
-                    pending.push(related);
-                }
-            }
-        }
+        let keep = self.with_ancestors(active);
+        let threads = &self.seen_threadsnaps;
         // Every thread of a process that has a kept thread.
         let kept_pids: HashSet<u64> = keep
             .iter()
@@ -2997,12 +3071,7 @@ impl ZoneInfo {
         }
 
         self.trim_parked_threads(self.max_parked);
-
-        let threads = &self.seen_threadsnaps;
-        self.last_activity_ts
-            .retain(|tid, _| threads.contains_key(tid));
-        self.first_seen_ts
-            .retain(|tid, _| threads.contains_key(tid));
+        self.forget_activity_of_gone_threads();
 
         if !idle.is_empty() {
             debug!(
@@ -3400,7 +3469,8 @@ impl ThreadState {
             idle_thread_timeout_ns: secs.saturating_mul(1_000_000_000),
             max_parked_per_zone: MAX_PARKED_THREADS_PER_ZONE,
             max_parked_total: MAX_PARKED_THREADS_TOTAL,
-            last_resnapshot_ts: HashMap::new(),
+            max_live_per_zone: MAX_LIVE_THREADS_PER_ZONE,
+            max_live_total: MAX_LIVE_THREADS_TOTAL,
         }
     }
 
@@ -3411,11 +3481,35 @@ impl ThreadState {
         self
     }
 
-    /// Keeps the parked threads of all zones together at or under `max_parked_total`.
-    /// Zone clocks aren't comparable, so instead of dropping the oldest across zones, this
-    /// finds the largest per-zone count `level` that fits and trims every zone above it to
-    /// `level` (oldest first). The zones with the most parked threads give up threads first,
-    /// and a quiet zone's few parked threads are kept.
+    #[cfg(test)]
+    fn with_live_limits(mut self, per_zone: usize, total: usize) -> Self {
+        self.max_live_per_zone = per_zone;
+        self.max_live_total = total;
+        self
+    }
+
+    /// The largest per-zone count `level` with `sum(min(count, level)) <= budget`: trimming
+    /// every zone above it to `level` fits the budget while the zones with the most entries
+    /// give up entries first and small zones keep theirs. Zone clocks aren't comparable, so
+    /// the node-wide caps share out by count rather than dropping the oldest across zones.
+    fn fair_level(mut counts: Vec<usize>, budget: usize) -> usize {
+        counts.sort_unstable();
+        let mut budget = budget;
+        let mut level = 0;
+        for (i, &count) in counts.iter().enumerate() {
+            let zones_left = counts.len() - i;
+            if count * zones_left <= budget {
+                budget -= count;
+                level = count;
+            } else {
+                return budget / zones_left;
+            }
+        }
+        level
+    }
+
+    /// Keeps the parked threads of all zones together at or under `max_parked_total`, by
+    /// trimming every zone above [`Self::fair_level`] (unprotected and oldest first).
     fn cap_parked_threads_total(&mut self) {
         let total: usize = self
             .zone_info
@@ -3425,31 +3519,47 @@ impl ThreadState {
         if total <= self.max_parked_total {
             return;
         }
-        let mut counts: Vec<usize> = self
+        let counts = self
             .zone_info
             .values()
             .map(|z| z.parked_threads.len())
             .collect();
-        counts.sort_unstable();
-        // Largest level with sum(min(count, level)) <= max_parked_total.
-        let mut budget = self.max_parked_total;
-        let mut level = 0;
-        for (i, &count) in counts.iter().enumerate() {
-            let zones_left = counts.len() - i;
-            if count * zones_left <= budget {
-                budget -= count;
-                level = count;
-            } else {
-                level = budget / zones_left;
-                break;
-            }
-        }
+        let level = Self::fair_level(counts, self.max_parked_total);
         for zinfo in self.zone_info.values_mut() {
             zinfo.trim_parked_threads(level);
         }
         debug!(
             "idle thread purge: {total} threads parked across zones, over {}; trimmed each zone to {level}",
             self.max_parked_total
+        );
+    }
+
+    /// Keeps the live threads of all zones together at or under `max_live_total`, by trimming
+    /// every zone above [`Self::fair_level`] (see [`ZoneInfo::trim_live_threads`]). Trims to
+    /// 7/8 of the cap, so a zone that keeps forking doesn't make every event pay for a trim.
+    /// `current` is the zone and thread of the event being processed, which stays.
+    fn cap_live_threads_total(&mut self, current: Option<(&str, u64)>) {
+        let total: usize = self
+            .zone_info
+            .values()
+            .map(|z| z.seen_threadsnaps.len())
+            .sum();
+        if total <= self.max_live_total {
+            return;
+        }
+        let counts = self
+            .zone_info
+            .values()
+            .map(|z| z.seen_threadsnaps.len())
+            .collect();
+        let level = Self::fair_level(counts, trim_target(self.max_live_total));
+        for (zone_id, zinfo) in self.zone_info.iter_mut() {
+            let keep = current.and_then(|(id, tid)| (id == zone_id).then_some(tid));
+            zinfo.trim_live_threads(level, keep);
+        }
+        warn!(
+            "{total} threads across zones, over the cap of {}; trimmed each zone to {level}",
+            self.max_live_total
         );
     }
 
@@ -3470,9 +3580,15 @@ impl ThreadState {
                 boot_epoch: snap.zone_boot_epoch,
                 idle_timeout_ns: self.idle_thread_timeout_ns,
                 max_parked: self.max_parked_per_zone,
+                max_live: self.max_live_per_zone,
                 ..Default::default()
             },
         );
+        // The snapshot comes from the zone, so it is held to the same caps.
+        if let Some(zinfo) = self.zone_info.get_mut(&snap.zone_id) {
+            zinfo.trim_live_threads(zinfo.max_live, None);
+        }
+        self.cap_live_threads_total(None);
     }
 
     /// Removes an entire zone's threadsnapshot from the state
@@ -3484,7 +3600,6 @@ impl ThreadState {
     /// skip the event if no record of that zone exists.
     pub fn drop_zone_from_snap(&mut self, zone_id: &str) {
         self.zone_info.remove(zone_id);
-        self.last_resnapshot_ts.remove(zone_id);
     }
 
     /// Returns `None` if no threadinfo exists in the table for the zone+threadid combo
@@ -3521,6 +3636,7 @@ impl ThreadState {
             return Ok(());
         };
 
+        let threads_before = zinfo.seen_threadsnaps.len();
         zinfo.unpark_thread(event.thread_id);
         let result = match etype {
             // Modern BPF driver only captures exit events - these enter events never arrive:
@@ -3670,35 +3786,27 @@ impl ThreadState {
                 Ok(())
             }
         };
-        // An event from a thread the table doesn't have, in a zone where the purge has dropped
-        // threads for good: the thread may be a live process that was forgotten.
-        let maybe_forgotten = zinfo.forgot_threads
-            && !zinfo.seen_threadsnaps.contains_key(&event.thread_id)
-            && !matches!(etype, PPME_PROCEXIT_E | PPME_PROCEXIT_1_E);
-        if zinfo.note_activity(event, etype) {
+        let parked = zinfo.note_activity(event, etype);
+        // Hard caps on the live table, whatever the zone sends.
+        let grew = zinfo.seen_threadsnaps.len() > threads_before;
+        if zinfo.seen_threadsnaps.len() > zinfo.max_live {
+            zinfo.trim_live_threads(trim_target(zinfo.max_live), Some(event.thread_id));
+        }
+        if parked {
             self.cap_parked_threads_total();
         }
-        result?;
-        if maybe_forgotten && self.resnapshot_due(&event.zone_id, event.timestamp) {
-            Err(ProcessingError::ZoneThreadsForgotten(format!(
-                "event from unknown thread {} after the idle purge dropped threads",
-                event.thread_id
-            )))?;
+        if grew {
+            self.cap_live_threads_total(Some((&event.zone_id, event.thread_id)));
         }
+        result?;
         Ok(())
     }
+}
 
-    /// Whether a snapshot refresh may be asked for `zone_id` at zone time `now`: at most once
-    /// per `RESNAPSHOT_MIN_INTERVAL_NS`. Records the request when it is.
-    fn resnapshot_due(&mut self, zone_id: &str, now: u64) -> bool {
-        match self.last_resnapshot_ts.get(zone_id) {
-            Some(&last) if now.saturating_sub(last) < RESNAPSHOT_MIN_INTERVAL_NS => false,
-            _ => {
-                self.last_resnapshot_ts.insert(zone_id.to_string(), now);
-                true
-            }
-        }
-    }
+/// What a live-table cap trims to once it's exceeded: 7/8 of it, so a zone that keeps
+/// adding threads pays for a trim once per `cap / 8` threads rather than on every event.
+fn trim_target(cap: usize) -> usize {
+    cap - cap / 8
 }
 
 #[cfg(test)]
@@ -5538,7 +5646,6 @@ mod tests {
         assert_eq!(zone.parked_threads.len(), 50);
         let old = zone.parked_threads.keys().filter(|&&t| t < 5_000).count();
         assert_eq!(old, 40, "protected threads outlast unprotected ones");
-        assert!(zone.forgot_threads);
     }
 
     /// Zone "z": init (1) plus, added after the snapshot, a shell 50 with a child 51, a
@@ -5597,44 +5704,115 @@ mod tests {
         assert_eq!(tinfo.exe, "/bin/sh");
     }
 
+    // A thread dropped for good just has no context; nothing in the zone can make the plugin
+    // drop or reconnect the zone's stream.
     #[test]
-    fn forgotten_live_thread_asks_for_a_snapshot_at_most_every_five_minutes() {
+    fn an_event_from_a_dropped_thread_is_not_an_error() {
         let mut state = churn_zone(5);
-        assert!(state.zone_info["z"].forgot_threads);
-        let is_forgotten = |r: Result<()>| {
-            matches!(
-                r.err().and_then(|e| e.downcast::<ProcessingError>().ok()),
-                Some(ProcessingError::ZoneThreadsForgotten(_))
-            )
-        };
-        // 110 was a short-lived leaf, dropped for good; it sends an event anyway.
-        assert!(is_forgotten(state.process_event(&quiet_event_in(
-            "z",
-            110,
-            23 * 60 * SEC
-        ))));
+        assert!(!known(&state, 110));
         assert!(
             state
-                .process_event(&quiet_event_in("z", 111, 24 * 60 * SEC))
-                .is_ok(),
-            "rate-limited"
+                .process_event(&quiet_event_in("z", 110, 23 * 60 * SEC))
+                .is_ok()
         );
-        assert!(is_forgotten(state.process_event(&quiet_event_in(
-            "z",
-            112,
-            29 * 60 * SEC
-        ))));
+    }
+
+    // ---- live-table caps (any zone, with or without exit events) ----
+
+    fn live_in(state: &ThreadState, zone: &str) -> usize {
+        state
+            .with_zoneinfo(zone, |z| Some(z.seen_threadsnaps.len()))
+            .unwrap()
+    }
+
+    /// Zone `zone`: init (1) and a shell 50 that forks `children` children (tids from 1000)
+    /// within a few seconds, so the idle purge has nothing to park. `exits` makes it a zone
+    /// that reports process exits (the purge is then off altogether).
+    fn forking_zone(state: &mut ThreadState, zone: &str, children: u64, exits: bool) {
+        zone_named(
+            state,
+            zone,
+            vec![thread(1, 1, 0, "/sbin/init"), thread(50, 50, 1, "/bin/sh")],
+        );
+        if exits {
+            let mut exit = procexit_event(9_999_999, 1, 0);
+            exit.zone_id = zone.to_string();
+            state.process_event(&exit).unwrap();
+        }
+        for (i, child) in (1_000..1_000 + children).enumerate() {
+            let mut fork = fork_child_event(child, 50, child as i64, SEC + i as u64);
+            fork.zone_id = zone.to_string();
+            state.process_event(&fork).unwrap();
+        }
     }
 
     #[test]
-    fn unknown_threads_do_not_ask_for_a_snapshot_before_anything_was_forgotten() {
-        let mut state = churn_zone(1_000);
-        assert!(!state.zone_info["z"].forgot_threads);
-        assert!(
-            state
-                .process_event(&quiet_event_in("z", 9_999, 23 * 60 * SEC))
-                .is_ok()
+    fn a_fork_storm_cannot_grow_a_zone_past_its_cap() {
+        for exits in [false, true] {
+            let mut state = ThreadState::with_idle_thread_timeout(600).with_live_limits(64, 10_000);
+            forking_zone(&mut state, "z", 1_000, exits);
+            let len = live_in(&state, "z");
+            assert!(len <= 64, "exits={exits}: {len} threads");
+            // The forking shell and init are parents of live threads, so they stay.
+            assert!(state.with_threadinfo("z", &50, |_| Some(())).is_some());
+            assert!(state.with_threadinfo("z", &1, |_| Some(())).is_some());
+            // The newest child is the most recently active, so it is kept.
+            assert!(state.with_threadinfo("z", &1_999, |_| Some(())).is_some());
+        }
+    }
+
+    #[test]
+    fn the_live_cap_drops_the_least_recently_active_first() {
+        let mut state = ThreadState::with_idle_thread_timeout(0).with_live_limits(16, 10_000);
+        forking_zone(&mut state, "z", 14, false);
+        // Child 1000 sends an event, so it is now more recent than 1001..1013.
+        let mut event = quiet_event_in("z", 1_000, 60 * SEC);
+        event.event_type = event_codes::PPME_SOCKET_SHUTDOWN_X as u32;
+        state.process_event(&event).unwrap();
+        // Two more children push the zone over 16.
+        for child in [2_000, 2_001] {
+            let mut fork = fork_child_event(child, 50, child as i64, 61 * SEC);
+            fork.zone_id = "z".to_string();
+            state.process_event(&fork).unwrap();
+        }
+        assert!(live_in(&state, "z") <= 16);
+        assert!(state.with_threadinfo("z", &1_000, |_| Some(())).is_some());
+        assert!(state.with_threadinfo("z", &1_001, |_| Some(())).is_none());
+    }
+
+    #[test]
+    fn live_threads_are_capped_across_zones_and_a_quiet_zone_keeps_its_own() {
+        let mut state = ThreadState::with_idle_thread_timeout(600).with_live_limits(10_000, 400);
+        forking_zone(&mut state, "quiet", 20, false);
+        forking_zone(&mut state, "storm1", 500, true);
+        forking_zone(&mut state, "storm2", 500, false);
+        let (quiet, s1, s2) = (
+            live_in(&state, "quiet"),
+            live_in(&state, "storm1"),
+            live_in(&state, "storm2"),
         );
+        assert!(quiet + s1 + s2 <= 400, "{quiet}+{s1}+{s2}");
+        assert_eq!(quiet, 22, "a small zone keeps all its threads");
+    }
+
+    #[test]
+    fn an_oversized_snapshot_is_held_to_the_cap() {
+        let mut state = ThreadState::default().with_live_limits(100, 10_000);
+        let mut threads = vec![thread(1, 1, 0, "/sbin/init")];
+        threads.extend((1_000..3_000).map(|tid| thread(tid, tid, 1, "/bin/sleep")));
+        zone_named(&mut state, "z", threads);
+        assert!(live_in(&state, "z") <= 100);
+        assert!(
+            state.with_threadinfo("z", &1, |_| Some(())).is_some(),
+            "init has children"
+        );
+    }
+
+    #[test]
+    fn fair_level_shares_out_by_count() {
+        assert_eq!(ThreadState::fair_level(vec![80, 80], 150), 75);
+        assert_eq!(ThreadState::fair_level(vec![10, 60, 90], 120), 55);
+        assert_eq!(ThreadState::fair_level(vec![10, 20], 100), 20);
     }
 
     #[test]
@@ -5642,6 +5820,8 @@ mod tests {
         let state = ThreadState::default();
         assert_eq!(state.max_parked_per_zone, 4096);
         assert_eq!(state.max_parked_total, 32_768);
+        assert_eq!(state.max_live_per_zone, 16_384);
+        assert_eq!(state.max_live_total, 65_536);
         assert_eq!(state.idle_thread_timeout_ns, 300 * SEC);
     }
 }

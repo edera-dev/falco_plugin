@@ -83,13 +83,28 @@ change 4), so the plugin no longer sends one. Instead:
     the zone snapshot, has forked children (a shell, a supervisor), or was
     active for at least 1 s. A quiet shell survives any amount of churn from
     `/bin/true`-style processes.
-  - **Recovery.** If a cap has dropped threads in a zone and an event then
-    arrives from a thread the table doesn't know, the thread may be a live
-    process that was dropped. The plugin reconnects that zone's stream
-    (as it does after CPU hotplug), and the zone's fresh thread snapshot
-    brings back every live process and clears out dead ones, like libsinsp's
-    `/proc` rescans. At most once per 5 minutes of zone time per zone. The
-    triggering event itself is lost, and events during the reconnect may be.
+  - **No recovery by reconnecting.** An earlier version reconnected a zone's
+    stream for a fresh snapshot when an event came from a dropped thread. Review
+    pointed out that any unprivileged process in the zone could trigger that
+    (churn until a cap drops threads, then wake a dropped one) and so open a
+    monitoring gap for the whole zone. It was removed: a dropped thread's later
+    events just have no process context until it forks or execs, and nothing a
+    zone sends makes the plugin drop or reconnect its stream.
+- **Live-table caps**, in every zone whether or not it reports exits, so a
+  misbehaving zone can't use the table to exhaust the host's Falco
+  (`ZoneInfo::trim_live_threads`, `ThreadState::cap_live_threads_total`):
+  - At most 16,384 threads per zone (about 57 MB) and 65,536 across all zones
+    (about 230 MB). The idle purge and exit events normally keep tables far
+    below this; the caps only matter for a zone that forks faster than they
+    clear threads, or sends an oversized snapshot.
+  - Past a cap, the table is trimmed to 7/8 of it, so a zone that keeps forking
+    pays for a trim once per 1/8 of the cap, not on every event.
+  - What goes first: threads without children, least recently active first.
+    The thread of the event being processed stays, with its process leader and
+    parents. Past the node-wide cap, the zones with the most threads give up
+    threads first (the same sharing as the parked cap); a quiet zone keeps its
+    own.
+  - Dropped threads are gone for good (not parked), so the caps bound memory.
 
 ### 3. Children move to the reaper on exit
 
@@ -160,9 +175,9 @@ events either way. The `-e 5` result above replaces it.
 - **`evt.category` and `evt.count.error.memory`** still show the zone's wrong
   string until zones send correct categories (protect fix below).
 - **Lost exit events** (ring-buffer drops) still leave entries behind. libsinsp
-  covers this with periodic `/proc` rescans; the zone snapshot on reconnect is
-  the nearest equivalent here. The 24-hour soak showed no buildup (see
-  Verification).
+  covers this with periodic `/proc` rescans; here the live-table caps bound
+  them, and a zone snapshot (after CPU hotplug) replaces the table. The
+  24-hour soak showed no buildup (see Verification).
 
 ## protect changes (separate PRs)
 
@@ -172,8 +187,8 @@ events either way. The `-e 5` result above replaces it.
   It fixes `evt.category` for new zones.
 - [edera-dev/protect#5079](https://github.com/edera-dev/protect/pull/5079),
   `fix(zone): include process exit in the default syscall set`, adds
-  `PPM_SC_SCHED_PROCESS_EXIT` to the zone default, which removes the need for
-  the plugin's copy (see the plan above).
+  `PPM_SC_SCHED_PROCESS_EXIT` to the zone default. The plugin keeps no copy of
+  the zone's default set; it sends zones no list (see change 4).
 
 This plugin change does not depend on either one: without #5079 the idle purge
 keeps the table bounded.
