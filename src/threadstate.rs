@@ -18,7 +18,7 @@ use libscap_bindings::{
     },
 };
 use log::{debug, error, trace, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
@@ -49,9 +49,82 @@ pub enum ProcessingError {
 
 impl std::error::Error for ProcessingError {}
 
-#[derive(Default)]
+/// How long a thread may go without events before the idle purge drops it, by default.
+/// See [`ZoneInfo::note_activity`].
+pub const DEFAULT_IDLE_THREAD_TIMEOUT_SECS: u64 = 300;
+
+/// How often (in zone time) the idle purge looks for idle threads.
+const IDLE_SWEEP_INTERVAL_NS: u64 = 60 * 1_000_000_000;
+
+/// A thread that was active for at least this long is protected (see [`is_protected`]).
+const PROTECTED_LIFETIME_NS: u64 = 1_000_000_000;
+
+/// Least zone time between two warnings about a zone's live table hitting its cap.
+const LIVE_CAP_WARN_INTERVAL_NS: u64 = 60 * 1_000_000_000;
+
+/// Whether a thread is likely alive and worth keeping when a cap must drop threads: it came
+/// from the zone snapshot (`first_seen_ts` 0), has children, or was active for at least
+/// `PROTECTED_LIFETIME_NS`. Short-lived processes that never forked, such as a flood of
+/// `/bin/true`, are not, so the caps drop them first and a flood mostly pushes out its own
+/// churn rather than an idle shell or service.
+fn is_protected(has_children: bool, first_seen_ts: u64, last_activity_ts: u64) -> bool {
+    has_children
+        || first_seen_ts == 0
+        || last_activity_ts.saturating_sub(first_seen_ts) >= PROTECTED_LIFETIME_NS
+}
+
+/// Most threads a zone's live table holds, whatever the zone sends: a zone that forks
+/// faster than the idle purge or its exit events clear threads can't grow it further. Past
+/// this, the least recently active threads are dropped for good (see
+/// [`ZoneInfo::trim_live_threads`]). A thread entry costs about 3.5 KB, so a zone at this cap
+/// holds about 57 MB.
+const MAX_LIVE_THREADS_PER_ZONE: usize = 16_384;
+
+/// Most live threads across all zones together (about 230 MB), so many zones each under
+/// their own cap can't add up to more. Past this, the zones with the most threads give up
+/// threads first (see [`ThreadState::cap_live_threads_total`]).
+const MAX_LIVE_THREADS_TOTAL: usize = 65_536;
+
+/// Most idle threads a zone keeps parked (restorable) after the idle purge; past this, the
+/// threads parked longest are dropped for good. A thread entry costs about 3.5 KB, so a
+/// zone at this cap holds about 14 MB of parked threads.
+const MAX_PARKED_THREADS_PER_ZONE: usize = 4096;
+
+/// Most parked threads across all zones together (about 115 MB), so the memory the idle purge
+/// can hold doesn't grow with the number of zones. Past this, the zones with the most parked
+/// threads give up their oldest first (see [`ThreadState::cap_parked_threads_total`]).
+const MAX_PARKED_THREADS_TOTAL: usize = 32_768;
+
 pub struct ThreadState {
     zone_info: HashMap<String, ZoneInfo>,
+    /// Idle purge timeout for new zones, in nanoseconds; 0 turns the idle purge off.
+    idle_thread_timeout_ns: u64,
+    /// Parked-thread caps: per zone, and across all zones.
+    max_parked_per_zone: usize,
+    max_parked_total: usize,
+    /// Live-table caps: per zone, and across all zones.
+    max_live_per_zone: usize,
+    max_live_total: usize,
+}
+
+/// A thread the idle purge took out of the table.
+///
+/// `protected` threads are the ones likely to still be alive and worth keeping: threads from the
+/// zone's snapshot, threads with children, and threads that were active for at least
+/// `PROTECTED_LIFETIME_NS`. Short-lived processes that never forked (the bulk of what busy
+/// zones park when they never report exits, and almost all already gone) are not, so the caps
+/// drop them first.
+struct ParkedThread {
+    parked_ts: u64,
+    first_seen_ts: u64,
+    protected: bool,
+    tinfo: ZoneKernelThreadInfo,
+}
+
+impl Default for ThreadState {
+    fn default() -> Self {
+        Self::with_idle_thread_timeout(DEFAULT_IDLE_THREAD_TIMEOUT_SECS)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -68,6 +141,28 @@ pub struct ZoneInfo {
     dropped_fds_by_thread: HashMap<u64, u64>,
     last_proc_switch_times_by_cpuid: HashMap<u32, ExecTime>,
     boot_epoch: u64,
+    /// Idle purge (fallback cleanup for zones that never report process exits):
+    /// timeout in ns (0 = off), whether this zone has sent a process exit, zone time of each
+    /// thread's last event (or of the sweep that first saw it), and when to sweep next.
+    /// Activity is tracked in every zone: the live-table cap uses it too.
+    idle_timeout_ns: u64,
+    saw_exit_event: bool,
+    last_activity_ts: HashMap<u64, u64>,
+    next_idle_sweep_ts: u64,
+    /// Threads the idle purge took out of the table, with the zone time they were parked.
+    /// A parked thread that sends an event is put back, so a quiet but live process is not
+    /// lost. Capped at `max_parked`, and across zones by `ThreadState::max_parked_total`.
+    parked_threads: HashMap<u64, ParkedThread>,
+    max_parked: usize,
+    /// Zone time each thread was first seen; 0 for threads from the zone snapshot.
+    first_seen_ts: HashMap<u64, u64>,
+    /// Most threads in `seen_threadsnaps` (see [`MAX_LIVE_THREADS_PER_ZONE`]); threads the
+    /// cap dropped since its last warning, and the zone time of the next allowed warning.
+    max_live: usize,
+    /// Zone time of the zone's latest event.
+    last_event_ts: u64,
+    live_dropped_unwarned: usize,
+    next_live_cap_warn_ts: u64,
 }
 
 impl ZoneInfo {
@@ -1775,6 +1870,7 @@ impl ZoneInfo {
                 )
                 .try_into()
                 .ok()
+                .filter(|&reaper: &u64| reaper > 0)
             } else {
                 None
             }
@@ -1783,9 +1879,10 @@ impl ZoneInfo {
         // Move any children of this thread to the reaper thread, if the event defines one.
         // Otherwise, orphan them. Note that as per libsinsp you cannot derive reaper thread
         // info from /proc scans, so this event is very much best effort/the only place to get reaper info
+        let exiting_tid = event.thread_id;
         self.with_mut_threadsnaps_ctx(|threadsnaps| {
             for tinfo in threadsnaps.values_mut() {
-                if tinfo.ptid.is_some() && tinfo.ptid == tinfo.tid {
+                if tinfo.ptid == Some(exiting_tid) {
                     tinfo.ptid = reaper_tid; // if reapertid is Some(u64), set that. Otherwise, set to None/orphan.
                 }
             }
@@ -2762,6 +2859,260 @@ impl ZoneInfo {
         self.dropped_fds_by_thread.insert(*tid, *fdi);
     }
 
+    /// Fallback cleanup for zones that never report process exits.
+    ///
+    /// Threads normally leave the table on their process exit event. Zones whose kernel event
+    /// set lacks process exit (the zone default up to Protect v1.13.x) never send one, so
+    /// without this the table would grow for as long as the zone runs. Until a zone sends its
+    /// first process exit, this checks at most once per `IDLE_SWEEP_INTERVAL_NS` of zone time
+    /// and parks threads that have had no events for `idle_timeout_ns` (see
+    /// `purge_idle_threads`). Once a zone has sent a process exit, exits do the cleanup and
+    /// this stops for that zone.
+    /// Returns true if it parked any threads.
+    fn note_activity(&mut self, event: &ZoneKernelSyscallEvent, etype: event_codes) -> bool {
+        if matches!(
+            etype,
+            event_codes::PPME_PROCEXIT_E | event_codes::PPME_PROCEXIT_1_E
+        ) && !self.saw_exit_event
+        {
+            self.saw_exit_event = true;
+            debug!("zone reports process exits; idle thread purge off for this zone");
+        }
+
+        let now = event.timestamp;
+        self.last_event_ts = now;
+        self.last_activity_ts.insert(event.thread_id, now);
+        self.first_seen_ts.entry(event.thread_id).or_insert(now);
+        // Exited threads leave the table without passing through here, so their activity
+        // entries are cleared on each sweep, or sooner if they pile up between sweeps.
+        if now < self.next_idle_sweep_ts {
+            if self.last_activity_ts.len() > 2 * self.max_live.max(1024) {
+                self.forget_activity_of_gone_threads();
+            }
+            return false;
+        }
+        self.next_idle_sweep_ts = now.saturating_add(IDLE_SWEEP_INTERVAL_NS);
+        if self.idle_timeout_ns == 0 || self.saw_exit_event {
+            self.forget_activity_of_gone_threads();
+            return false;
+        }
+        !self.purge_idle_threads(now, event.thread_id).is_empty()
+    }
+
+    /// `tids` plus, transitively, the process leaders and parents of those in the table.
+    fn with_ancestors(&self, mut tids: HashSet<u64>) -> HashSet<u64> {
+        let mut pending: Vec<u64> = tids.iter().copied().collect();
+        while let Some(tid) = pending.pop() {
+            let Some(tinfo) = self.seen_threadsnaps.get(&tid) else {
+                continue;
+            };
+            for related in [tinfo.ptid, tinfo.pid].into_iter().flatten() {
+                if self.seen_threadsnaps.contains_key(&related) && tids.insert(related) {
+                    pending.push(related);
+                }
+            }
+        }
+        tids
+    }
+
+    /// Clears the activity bookkeeping of threads no longer in the table.
+    fn forget_activity_of_gone_threads(&mut self) {
+        let threads = &self.seen_threadsnaps;
+        self.last_activity_ts
+            .retain(|tid, _| threads.contains_key(tid));
+        self.first_seen_ts
+            .retain(|tid, _| threads.contains_key(tid));
+    }
+
+    /// Drops threads from the live table for good until at most `limit` remain. The thread of
+    /// the event being processed (`current_tid`) stays, with its process leader and parents up
+    /// the tree, since rules read them for that event. Of the rest, unprotected threads go
+    /// first (see [`is_protected`]), then protected ones; within each, threads without
+    /// children first, then least recently active first. A dropped thread's later events have no process context until it forks or execs.
+    /// `now` is the zone time, for rate-limiting the warning. Returns how many were dropped.
+    fn trim_live_threads(&mut self, limit: usize, current_tid: Option<u64>, now: u64) -> usize {
+        let excess = self.seen_threadsnaps.len().saturating_sub(limit);
+        if excess == 0 {
+            return 0;
+        }
+        let keep = self.with_ancestors(current_tid.into_iter().collect());
+        let parents: HashSet<u64> = self
+            .seen_threadsnaps
+            .values()
+            .filter_map(|t| t.ptid)
+            .collect();
+        // Unprotected first, then protected; within each, threads without children first.
+        let mut order: Vec<(bool, bool, u64, u64)> = self
+            .seen_threadsnaps
+            .keys()
+            .filter(|tid| !keep.contains(tid))
+            .map(|&tid| {
+                let last = self.last_activity_ts.get(&tid).copied().unwrap_or(0);
+                // No first-seen time: a thread created by another's fork that never sent an
+                // event of its own, so not long-lived as far as we know.
+                let first_seen = self.first_seen_ts.get(&tid).copied().unwrap_or(u64::MAX);
+                let has_children = parents.contains(&tid);
+                let protected = is_protected(has_children, first_seen, last);
+                (protected, has_children, last, tid)
+            })
+            .collect();
+        order.sort_unstable();
+        let mut dropped = 0;
+        for (_, _, _, tid) in order.into_iter().take(excess) {
+            self.seen_threadsnaps.remove(&tid);
+            self.last_activity_ts.remove(&tid);
+            self.first_seen_ts.remove(&tid);
+            self.dropped_fds_by_thread.remove(&tid);
+            dropped += 1;
+        }
+        // A zone this far over normal sizes is worth seeing every time, at a capped rate.
+        self.live_dropped_unwarned += dropped;
+        if now >= self.next_live_cap_warn_ts {
+            self.next_live_cap_warn_ts = now.saturating_add(LIVE_CAP_WARN_INTERVAL_NS);
+            warn!(
+                "zone thread table over its cap of {}: dropped {} threads since the last warning \
+                 (short-lived and least recently active first); their later events lack process \
+                 context until they fork or exec",
+                self.max_live, self.live_dropped_unwarned
+            );
+            self.live_dropped_unwarned = 0;
+        } else {
+            debug!("zone thread table: over the cap, dropped {dropped} threads");
+        }
+        dropped
+    }
+
+    /// Drops parked threads for good until at most `limit` remain: unprotected ones first,
+    /// then protected ones, those parked longest first within each.
+    fn trim_parked_threads(&mut self, limit: usize) {
+        let excess = self.parked_threads.len().saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        let mut order: Vec<(bool, u64, u64)> = self
+            .parked_threads
+            .iter()
+            .map(|(&tid, p)| (p.protected, p.parked_ts, tid))
+            .collect();
+        order.sort_unstable();
+        let mut dropped_protected = 0;
+        for (protected, _, tid) in order.into_iter().take(excess) {
+            self.parked_threads.remove(&tid);
+            dropped_protected += usize::from(protected);
+        }
+        if dropped_protected > 0 {
+            debug!(
+                "idle thread purge: over the parked cap of {limit}, dropped {dropped_protected} protected threads"
+            );
+        }
+    }
+
+    /// Puts a parked thread back in the table before its event is processed, so a process
+    /// that was quiet for longer than the idle timeout keeps its context (exe, fds, parent).
+    /// If its TID was reused by a new process, the new process's clone/execve events replace
+    /// the entry as they would for any stale entry.
+    /// Its parked process leader and parents up the tree come back with it, for the
+    /// process and parent fields rules use.
+    fn unpark_thread(&mut self, tid: u64) {
+        if self.parked_threads.is_empty() || self.seen_threadsnaps.contains_key(&tid) {
+            return;
+        }
+        let mut pending = vec![tid];
+        while let Some(tid) = pending.pop() {
+            if self.seen_threadsnaps.contains_key(&tid) {
+                continue;
+            }
+            let Some(parked) = self.parked_threads.remove(&tid) else {
+                continue;
+            };
+            debug!("idle thread purge: thread {tid} is needed again, restored");
+            let tinfo = parked.tinfo;
+            pending.extend([tinfo.ptid, tinfo.pid].into_iter().flatten());
+            self.first_seen_ts.insert(tid, parked.first_seen_ts);
+            self.seen_threadsnaps.insert(tid, tinfo);
+        }
+    }
+
+    /// Parks threads idle for at least `idle_timeout_ns` at zone time `now`. Threads without
+    /// recorded activity start their idle time now. A thread is kept, even if idle, while
+    /// anything related is active: `current_tid`, a thread of the same process, a child, or
+    /// a child's parents up the tree. So an idle main thread with busy workers, or a shell
+    /// waiting on a busy child, stays in the table. Returns the parked thread IDs.
+    fn purge_idle_threads(&mut self, now: u64, current_tid: u64) -> Vec<u64> {
+        for tid in self.seen_threadsnaps.keys() {
+            self.last_activity_ts.entry(*tid).or_insert(now);
+        }
+        let timeout = self.idle_timeout_ns;
+        let threads = &self.seen_threadsnaps;
+
+        // Active threads, then (transitively) their parents and process leaders.
+        let active: HashSet<u64> = self
+            .last_activity_ts
+            .iter()
+            .filter(|&(&tid, &last)| {
+                threads.contains_key(&tid)
+                    && (tid == current_tid || now.saturating_sub(last) < timeout)
+            })
+            .map(|(&tid, _)| tid)
+            .collect();
+        let keep = self.with_ancestors(active);
+        let threads = &self.seen_threadsnaps;
+        // Every thread of a process that has a kept thread.
+        let kept_pids: HashSet<u64> = keep
+            .iter()
+            .filter_map(|tid| threads.get(tid).and_then(|t| t.pid))
+            .collect();
+
+        let idle: Vec<u64> = threads
+            .iter()
+            .filter(|&(tid, tinfo)| {
+                !keep.contains(tid) && !tinfo.pid.is_some_and(|pid| kept_pids.contains(&pid))
+            })
+            .map(|(&tid, _)| tid)
+            .collect();
+        // Threads with children (in the table or parked) are protected when parked.
+        let parents: HashSet<u64> = threads
+            .values()
+            .chain(self.parked_threads.values().map(|p| &p.tinfo))
+            .filter_map(|t| t.ptid)
+            .collect();
+        for tid in &idle {
+            if let Some(tinfo) = self.seen_threadsnaps.remove(tid) {
+                let first_seen_ts = self.first_seen_ts.remove(tid).unwrap_or(now);
+                let last = self
+                    .last_activity_ts
+                    .get(tid)
+                    .copied()
+                    .unwrap_or(first_seen_ts);
+                let protected = is_protected(parents.contains(tid), first_seen_ts, last);
+                self.parked_threads.insert(
+                    *tid,
+                    ParkedThread {
+                        parked_ts: now,
+                        first_seen_ts,
+                        protected,
+                        tinfo,
+                    },
+                );
+            }
+            self.dropped_fds_by_thread.remove(tid);
+        }
+
+        self.trim_parked_threads(self.max_parked);
+        self.forget_activity_of_gone_threads();
+
+        if !idle.is_empty() {
+            debug!(
+                "idle thread purge: parked {} threads idle for {}s or more ({} in table, {} parked)",
+                idle.len(),
+                timeout / 1_000_000_000,
+                self.seen_threadsnaps.len(),
+                self.parked_threads.len()
+            );
+        }
+        idle
+    }
+
     /// This function cleans any threads previously marked as dead from the threadsnapshot.
     /// It will never purge the current event's thread, even if that thread has been marked as dead.
     /// That is because a thread's event needs to stick around for context for
@@ -3138,6 +3489,109 @@ impl ZoneInfo {
 }
 
 impl ThreadState {
+    /// A thread table whose idle purge drops threads after `secs` seconds without events,
+    /// in zones that never report process exits. 0 turns the idle purge off.
+    pub fn with_idle_thread_timeout(secs: u64) -> Self {
+        Self {
+            zone_info: HashMap::new(),
+            idle_thread_timeout_ns: secs.saturating_mul(1_000_000_000),
+            max_parked_per_zone: MAX_PARKED_THREADS_PER_ZONE,
+            max_parked_total: MAX_PARKED_THREADS_TOTAL,
+            max_live_per_zone: MAX_LIVE_THREADS_PER_ZONE,
+            max_live_total: MAX_LIVE_THREADS_TOTAL,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_parked_limits(mut self, per_zone: usize, total: usize) -> Self {
+        self.max_parked_per_zone = per_zone;
+        self.max_parked_total = total;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_live_limits(mut self, per_zone: usize, total: usize) -> Self {
+        self.max_live_per_zone = per_zone;
+        self.max_live_total = total;
+        self
+    }
+
+    /// The largest per-zone count `level` with `sum(min(count, level)) <= budget`: trimming
+    /// every zone above it to `level` fits the budget while the zones with the most entries
+    /// give up entries first and small zones keep theirs. Zone clocks aren't comparable, so
+    /// the node-wide caps share out by count rather than dropping the oldest across zones.
+    fn fair_level(mut counts: Vec<usize>, budget: usize) -> usize {
+        counts.sort_unstable();
+        let mut budget = budget;
+        let mut level = 0;
+        for (i, &count) in counts.iter().enumerate() {
+            let zones_left = counts.len() - i;
+            if count * zones_left <= budget {
+                budget -= count;
+                level = count;
+            } else {
+                return budget / zones_left;
+            }
+        }
+        level
+    }
+
+    /// Keeps the parked threads of all zones together at or under `max_parked_total`, by
+    /// trimming every zone above [`Self::fair_level`] (unprotected and oldest first).
+    fn cap_parked_threads_total(&mut self) {
+        let total: usize = self
+            .zone_info
+            .values()
+            .map(|z| z.parked_threads.len())
+            .sum();
+        if total <= self.max_parked_total {
+            return;
+        }
+        let counts = self
+            .zone_info
+            .values()
+            .map(|z| z.parked_threads.len())
+            .collect();
+        let level = Self::fair_level(counts, self.max_parked_total);
+        for zinfo in self.zone_info.values_mut() {
+            zinfo.trim_parked_threads(level);
+        }
+        debug!(
+            "idle thread purge: {total} threads parked across zones, over {}; trimmed each zone to {level}",
+            self.max_parked_total
+        );
+    }
+
+    /// Keeps the live threads of all zones together at or under `max_live_total`, by trimming
+    /// every zone above [`Self::fair_level`] (see [`ZoneInfo::trim_live_threads`]). Trims to
+    /// 7/8 of the cap, so a zone that keeps forking doesn't make every event pay for a trim.
+    /// `current` is the zone and thread of the event being processed, which stays.
+    fn cap_live_threads_total(&mut self, current: Option<(&str, u64)>) {
+        let total: usize = self
+            .zone_info
+            .values()
+            .map(|z| z.seen_threadsnaps.len())
+            .sum();
+        if total <= self.max_live_total {
+            return;
+        }
+        let counts = self
+            .zone_info
+            .values()
+            .map(|z| z.seen_threadsnaps.len())
+            .collect();
+        let level = Self::fair_level(counts, trim_target(self.max_live_total));
+        for (zone_id, zinfo) in self.zone_info.iter_mut() {
+            let keep = current.and_then(|(id, tid)| (id == zone_id).then_some(tid));
+            let now = zinfo.last_event_ts;
+            zinfo.trim_live_threads(level, keep, now);
+        }
+        warn!(
+            "{total} threads across zones, over the cap of {}; trimmed each zone to {level}",
+            self.max_live_total
+        );
+    }
+
     /// Note that this (intentionally) will clear/drop the entire threadstate for the zone,
     /// and replace it with the new one, starting from scratch,
     /// if a given zone ID already has a thread snapshot.
@@ -3145,14 +3599,25 @@ impl ThreadState {
     /// This is because a "new snapshot" is always assumed to be a state-initializing
     /// (or re-initializing) event.
     pub fn init_zone_with_snap(&mut self, snap: ZoneKernelThreadSnapshotEvent) {
+        // Snapshot threads already existed, so they count as long-lived.
+        let first_seen_ts = snap.thread_info.keys().map(|&tid| (tid, 0)).collect();
         self.zone_info.insert(
             snap.zone_id.clone(),
             ZoneInfo {
+                first_seen_ts,
                 seen_threadsnaps: snap.thread_info,
                 boot_epoch: snap.zone_boot_epoch,
+                idle_timeout_ns: self.idle_thread_timeout_ns,
+                max_parked: self.max_parked_per_zone,
+                max_live: self.max_live_per_zone,
                 ..Default::default()
             },
         );
+        // The snapshot comes from the zone, so it is held to the same caps.
+        if let Some(zinfo) = self.zone_info.get_mut(&snap.zone_id) {
+            zinfo.trim_live_threads(zinfo.max_live, None, 0);
+        }
+        self.cap_live_threads_total(None);
     }
 
     /// Removes an entire zone's threadsnapshot from the state
@@ -3200,7 +3665,9 @@ impl ThreadState {
             return Ok(());
         };
 
-        match etype {
+        let threads_before = zinfo.seen_threadsnaps.len();
+        zinfo.unpark_thread(event.thread_id);
+        let result = match etype {
             // Modern BPF driver only captures exit events - these enter events never arrive:
             // PPME_SYSCALL_OPEN_E | PPME_SYSCALL_CREAT_E | PPME_SYSCALL_OPENAT_E |
             // PPME_SYSCALL_OPENAT_2_E | PPME_SYSCALL_OPENAT2_E | PPME_SYSCALL_EXECVE_19_E |
@@ -3347,8 +3814,32 @@ impl ThreadState {
                 trace!("unhandled syscall: {:?}", event);
                 Ok(())
             }
+        };
+        let parked = zinfo.note_activity(event, etype);
+        // Hard caps on the live table, whatever the zone sends.
+        let grew = zinfo.seen_threadsnaps.len() > threads_before;
+        if zinfo.seen_threadsnaps.len() > zinfo.max_live {
+            zinfo.trim_live_threads(
+                trim_target(zinfo.max_live),
+                Some(event.thread_id),
+                event.timestamp,
+            );
         }
+        if parked {
+            self.cap_parked_threads_total();
+        }
+        if grew {
+            self.cap_live_threads_total(Some((&event.zone_id, event.thread_id)));
+        }
+        result?;
+        Ok(())
     }
+}
+
+/// What a live-table cap trims to once it's exceeded: 7/8 of it, so a zone that keeps
+/// adding threads pays for a trim once per `cap / 8` threads rather than on every event.
+fn trim_target(cap: usize) -> usize {
+    cap - cap / 8
 }
 
 #[cfg(test)]
@@ -3736,6 +4227,314 @@ mod tests {
         assert_eq!(tinfo.exe, "/bin/bash");
         assert!(tinfo.args.contains("bash"));
         assert!(tinfo.args.contains("echo test"));
+    }
+
+    /// Builds an event the way zones on Edera 1.13.x send it: every syscall event
+    /// is labelled "EC_TRACEPOINT" (edera-dev/falco_plugin#154).
+    fn zone_event(
+        thread_id: u64,
+        event_type: event_codes,
+        timestamp: u64,
+        params: Vec<ZoneKernelEventParam>,
+    ) -> ZoneKernelSyscallEvent {
+        ZoneKernelSyscallEvent {
+            zone_id: "test-zone".to_string(),
+            thread_id,
+            timestamp,
+            event_type: event_type as u32,
+            event_name: format!("{event_type:?}"),
+            event_category: "EC_TRACEPOINT".to_string(),
+            event_params: params,
+            ..Default::default()
+        }
+    }
+
+    fn i64p(v: i64) -> ZoneKernelEventParam {
+        create_param(0, v.to_ne_bytes().to_vec(), v.to_string())
+    }
+    fn u64p(v: u64) -> ZoneKernelEventParam {
+        create_param(0, v.to_ne_bytes().to_vec(), v.to_string())
+    }
+    fn u32p(v: u32) -> ZoneKernelEventParam {
+        create_param(0, v.to_ne_bytes().to_vec(), v.to_string())
+    }
+    fn strp(s: &str) -> ZoneKernelEventParam {
+        let mut data = s.as_bytes().to_vec();
+        data.push(0);
+        create_param(0, data, s.to_string())
+    }
+    fn emptyp() -> ZoneKernelEventParam {
+        create_param(0, vec![], String::new())
+    }
+
+    /// fork() as seen by the child, which runs in a PID namespace: [res, exe, args, tid,
+    /// pid, ptid, cwd, fdlimit, pgft_maj, pgft_min, vm_size, vm_rss, vm_swap, comm,
+    /// cgroups, flags, uid, gid, vtid, vpid, pidns_init_start_ts]
+    fn fork_child_event(child: u64, parent: u64, vtid: i64, ts: u64) -> ZoneKernelSyscallEvent {
+        zone_event(
+            child,
+            event_codes::PPME_SYSCALL_FORK_20_X,
+            ts,
+            vec![
+                i64p(0),
+                strp("/bin/styrolite"),
+                strp("styrolite"),
+                i64p(child as i64),
+                i64p(child as i64),
+                i64p(parent as i64),
+                emptyp(),
+                i64p(1024),
+                u64p(0),
+                u64p(0),
+                u32p(0),
+                u32p(0),
+                u32p(0),
+                strp("styrolite"),
+                emptyp(),
+                u32p(ppm_consts::PPM_CL_CHILD_IN_PIDNS),
+                u32p(0),
+                u32p(0),
+                i64p(vtid),
+                i64p(vtid),
+                u64p(0),
+            ],
+        )
+    }
+
+    /// Process exit: [status, ret, sig, core, reaper_tid]
+    fn procexit_event(tid: u64, reaper: i64, ts: u64) -> ZoneKernelSyscallEvent {
+        zone_event(
+            tid,
+            event_codes::PPME_PROCEXIT_1_E,
+            ts,
+            vec![
+                i64p(0),
+                i64p(0),
+                create_param(0, vec![0], String::new()),
+                create_param(0, vec![0], String::new()),
+                i64p(reaper),
+            ],
+        )
+    }
+
+    fn snapshot_with_parent(state: &mut ThreadState) {
+        let mut parent = create_thread_info(100, 100);
+        parent.exe = "/bin/styrolite".to_string();
+        let mut thread_info = HashMap::new();
+        thread_info.insert(100, parent);
+        // An unrelated process whose exit triggers the dead-thread purge.
+        thread_info.insert(200, create_thread_info(200, 200));
+        state.init_zone_with_snap(ZoneKernelThreadSnapshotEvent {
+            zone_id: "test-zone".to_string(),
+            thread_info,
+            zone_boot_epoch: 0,
+        });
+    }
+
+    fn known(state: &ThreadState, tid: u64) -> bool {
+        state
+            .with_threadinfo("test-zone", &tid, |_| Some(()))
+            .is_some()
+    }
+
+    #[test]
+    fn exited_processes_leave_the_thread_table() {
+        let mut state = ThreadState::default();
+        snapshot_with_parent(&mut state);
+
+        for (i, child) in (101..111u64).enumerate() {
+            let ts = 1_000 + i as u64 * 10;
+            state
+                .process_event(&fork_child_event(child, 100, child as i64, ts))
+                .unwrap();
+            state
+                .process_event(&procexit_event(child, 0, ts + 1))
+                .unwrap();
+        }
+        // The last exiting thread stays until the next exit, for rule context.
+        state.process_event(&procexit_event(200, 0, 5_000)).unwrap();
+
+        let table_len = state
+            .with_zoneinfo("test-zone", |z| Some(z.seen_threadsnaps.len()))
+            .unwrap();
+        // 100 is alive; 200 just exited and stays until the next exit.
+        assert_eq!(table_len, 2, "every exited child should be gone");
+    }
+
+    #[test]
+    fn children_of_an_exited_process_move_to_the_reaper_and_stay() {
+        let mut state = ThreadState::default();
+        snapshot_with_parent(&mut state);
+        state
+            .process_event(&fork_child_event(101, 100, 6, 1_000))
+            .unwrap();
+
+        state.process_event(&procexit_event(100, 1, 2_000)).unwrap();
+        assert_eq!(
+            state.with_threadinfo("test-zone", &101, |t| t.ptid),
+            Some(1)
+        );
+
+        // A later exit purges the dead parent; its running child must survive.
+        state.process_event(&procexit_event(200, 0, 3_000)).unwrap();
+        assert!(!known(&state, 100));
+        assert!(known(&state, 101));
+    }
+
+    /// execve(): [res, exe, args, tid, pid, ptid, cwd, fdlimit, pgft_maj, pgft_min,
+    /// vm_size, vm_rss, vm_swap, comm, ...optional params left empty]
+    fn execve_event(tid: u64, parent: u64, exe: &str, ts: u64) -> ZoneKernelSyscallEvent {
+        let comm = exe.rsplit('/').next().unwrap_or(exe);
+        let mut params = vec![
+            i64p(0),
+            strp(exe),
+            strp(comm),
+            i64p(tid as i64),
+            u64p(tid),
+            u64p(parent),
+            emptyp(),
+            i64p(1024),
+            u64p(0),
+            u64p(0),
+            u32p(0),
+            u32p(0),
+            u32p(0),
+            strp(comm),
+        ];
+        params.resize_with(30, emptyp);
+        zone_event(tid, event_codes::PPME_SYSCALL_EXECVE_19_X, ts, params)
+    }
+
+    fn exe_of(state: &ThreadState, tid: u64) -> Option<String> {
+        state.with_threadinfo("test-zone", &tid, |t| Some(t.exe.clone()))
+    }
+
+    #[test]
+    fn reused_pid_reports_the_new_program() {
+        let mut state = ThreadState::default();
+        snapshot_with_parent(&mut state);
+
+        state
+            .process_event(&fork_child_event(101, 100, 6, 1_000))
+            .unwrap();
+        state
+            .process_event(&execve_event(101, 100, "/bin/cat", 2_000))
+            .unwrap();
+        state.process_event(&procexit_event(101, 0, 3_000)).unwrap();
+        state.process_event(&procexit_event(200, 0, 4_000)).unwrap();
+        assert!(!known(&state, 101), "exited process must be purged");
+
+        // The zone hands PID 101 to a new process, seconds later.
+        state
+            .process_event(&fork_child_event(101, 100, 7, 10_000_000_000))
+            .unwrap();
+        state
+            .process_event(&execve_event(101, 100, "/bin/ls", 10_000_001_000))
+            .unwrap();
+        assert_eq!(exe_of(&state, 101).as_deref(), Some("/bin/ls"));
+    }
+
+    #[test]
+    fn reused_pid_replaces_a_stale_entry_when_the_exit_was_missed() {
+        let mut state = ThreadState::default();
+        snapshot_with_parent(&mut state);
+
+        state
+            .process_event(&fork_child_event(101, 100, 6, 1_000))
+            .unwrap();
+        state
+            .process_event(&execve_event(101, 100, "/bin/cat", 2_000))
+            .unwrap();
+
+        // No exit event for the old 101 (e.g. dropped); a new process gets PID 101
+        // more than two seconds after the old one was cloned.
+        state
+            .process_event(&fork_child_event(101, 100, 7, 10_000_000_000))
+            .unwrap();
+        assert_eq!(exe_of(&state, 101).as_deref(), Some("/bin/styrolite"));
+        state
+            .process_event(&execve_event(101, 100, "/bin/ls", 10_000_001_000))
+            .unwrap();
+        assert_eq!(exe_of(&state, 101).as_deref(), Some("/bin/ls"));
+    }
+
+    /// Replays what w4 showed for `kubectl exec ... cat /etc/shadow` in an Edera zone:
+    /// a known process forks a child inside a PID namespace (child-side clone event,
+    /// retval 0), the child execs `cat`, and `cat` opens /etc/shadow. With every event
+    /// labelled "EC_TRACEPOINT", the plugin used to ignore all return values, so the
+    /// child was never added, and the open recorded no file name.
+    #[test]
+    fn new_process_in_pidns_is_tracked_despite_tracepoint_category() {
+        let mut state = ThreadState::default();
+        snapshot_with_parent(&mut state);
+
+        let fork_child = fork_child_event(101, 100, 6, 1_000);
+        state.process_event(&fork_child).unwrap();
+        assert!(
+            state
+                .with_threadinfo("test-zone", &101, |_| Some(()))
+                .is_some(),
+            "child of fork() must be added to the thread table"
+        );
+
+        // execve(): [res, exe, args, tid, pid, ptid, cwd, fdlimit, pgft_maj, pgft_min,
+        // vm_size, vm_rss, vm_swap, comm, ...optional params left empty]
+        let mut execve_params = vec![
+            i64p(0),
+            strp("/bin/cat"),
+            strp("/etc/shadow"),
+            i64p(101),
+            u64p(101),
+            u64p(100),
+            emptyp(),
+            i64p(1024),
+            u64p(0),
+            u64p(0),
+            u32p(0),
+            u32p(0),
+            u32p(0),
+            strp("cat"),
+        ];
+        execve_params.resize_with(30, emptyp);
+        let execve = zone_event(
+            101,
+            event_codes::PPME_SYSCALL_EXECVE_19_X,
+            2_000,
+            execve_params,
+        );
+        state.process_event(&execve).unwrap();
+        assert_eq!(
+            state
+                .with_threadinfo("test-zone", &101, |t| Some(t.exe.clone()))
+                .as_deref(),
+            Some("/bin/cat")
+        );
+
+        // open(): [fd, name, flags, mode, dev, ino]
+        let mut fd_param = i64p(3);
+        fd_param.param_type = param_type::PT_FD as u32;
+        let open = zone_event(
+            101,
+            event_codes::PPME_SYSCALL_OPEN_X,
+            3_000,
+            vec![
+                fd_param,
+                strp("/etc/shadow"),
+                u32p(ppm_consts::PPM_O_RDONLY),
+                u32p(0),
+                u32p(0),
+                u64p(0),
+            ],
+        );
+        state.process_event(&open).unwrap();
+
+        let fdinfo = state
+            .with_zoneinfo("test-zone", |z| z.get_event_fdinfo(&open))
+            .expect("open must record fd 3 for the new process");
+        match fdinfo.info.and_then(|i| i.info_type) {
+            Some(InfoType::RegularFile(f)) => assert_eq!(f.name, "/etc/shadow"),
+            other => panic!("expected a regular file, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4564,5 +5363,533 @@ mod tests {
                 info_type: Some(InfoType::Ipv4Socket(_)),
             })
         ));
+    }
+
+    // ---- idle thread purge (zones that never report process exits) ----
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// An event that changes nothing in the table, from `tid` at zone time `ts`.
+    fn quiet_event(tid: u64, ts: u64) -> ZoneKernelSyscallEvent {
+        zone_event(tid, event_codes::PPME_SOCKET_SHUTDOWN_X, ts, vec![])
+    }
+
+    fn thread(tid: u64, pid: u64, ptid: u64, exe: &str) -> ZoneKernelThreadInfo {
+        let mut tinfo = create_thread_info(tid, pid);
+        tinfo.ptid = Some(ptid);
+        tinfo.exe = exe.to_string();
+        tinfo
+    }
+
+    fn zone_with(state: &mut ThreadState, threads: Vec<ZoneKernelThreadInfo>) {
+        state.init_zone_with_snap(ZoneKernelThreadSnapshotEvent {
+            zone_id: "test-zone".to_string(),
+            thread_info: threads.into_iter().map(|t| (t.tid.unwrap(), t)).collect(),
+            zone_boot_epoch: 0,
+        });
+    }
+
+    fn table_len(state: &ThreadState) -> usize {
+        state
+            .with_zoneinfo("test-zone", |z| Some(z.seen_threadsnaps.len()))
+            .unwrap()
+    }
+
+    fn parked_len(state: &ThreadState) -> usize {
+        state
+            .with_zoneinfo("test-zone", |z| Some(z.parked_threads.len()))
+            .unwrap()
+    }
+
+    /// Two unrelated processes, 100 (busy) and 200 (quiet), with a 600 s timeout.
+    fn busy_and_quiet() -> ThreadState {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        zone_with(
+            &mut state,
+            vec![
+                thread(100, 100, 1, "/bin/busy"),
+                thread(200, 200, 1, "/bin/quiet"),
+            ],
+        );
+        state
+    }
+
+    #[test]
+    fn idle_threads_leave_the_table_without_exit_events() {
+        let mut state = busy_and_quiet();
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        // 9 minutes in: nothing has been idle for 10 minutes yet.
+        state
+            .process_event(&quiet_event(100, 9 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 200));
+        // 11 minutes in: 200 has been idle for 10+ minutes, 100 is busy.
+        state
+            .process_event(&quiet_event(100, 11 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 100));
+        assert!(!known(&state, 200));
+        assert_eq!(parked_len(&state), 1);
+    }
+
+    // A quiet but live process must not lose its context: its next event restores it.
+    #[test]
+    fn a_quiet_process_is_restored_on_its_next_event() {
+        let mut state = busy_and_quiet();
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 11 * 60 * SEC))
+            .unwrap();
+        assert!(!known(&state, 200));
+
+        // 100 stays busy, so only 200 is in question.
+        state
+            .process_event(&quiet_event(100, 60 * 60 * SEC - 1))
+            .unwrap();
+        state
+            .process_event(&quiet_event(200, 60 * 60 * SEC))
+            .unwrap();
+        assert_eq!(
+            state.with_threadinfo("test-zone", &200, |t| Some(t.exe.clone())),
+            Some("/bin/quiet".to_string())
+        );
+        assert_eq!(parked_len(&state), 0);
+    }
+
+    // When a parked child wakes up, its parked parents come back too (for proc.pname etc.).
+    #[test]
+    fn restoring_a_thread_restores_its_parents() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        zone_with(
+            &mut state,
+            vec![
+                thread(100, 100, 1, "/bin/busy"),
+                thread(300, 300, 1, "/bin/sh"),
+                thread(301, 301, 300, "/usr/bin/sleep"),
+            ],
+        );
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 11 * 60 * SEC))
+            .unwrap();
+        assert!(!known(&state, 300) && !known(&state, 301));
+
+        state
+            .process_event(&quiet_event(301, 20 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 301));
+        assert!(
+            known(&state, 300),
+            "the parent should come back with its child"
+        );
+    }
+
+    // An idle process leader with busy worker threads, and an idle shell waiting on a busy
+    // child, stay in the table: rules read them for process and parent fields.
+    #[test]
+    fn idle_leaders_and_parents_of_busy_threads_stay() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        zone_with(
+            &mut state,
+            vec![
+                thread(300, 300, 1, "/bin/sh"),
+                thread(301, 301, 300, "/usr/bin/make"),
+                thread(400, 400, 1, "/usr/bin/server"),
+                thread(401, 400, 400, "/usr/bin/server"),
+                thread(402, 400, 400, "/usr/bin/server"),
+            ],
+        );
+        for minute in 0..=11 {
+            state
+                .process_event(&quiet_event(301, minute * 60 * SEC))
+                .unwrap();
+            state
+                .process_event(&quiet_event(401, minute * 60 * SEC + 1))
+                .unwrap();
+        }
+        for tid in [300, 301, 400, 401, 402] {
+            assert!(known(&state, tid), "thread {tid} should stay");
+        }
+        assert_eq!(parked_len(&state), 0);
+    }
+
+    // Zones that report process exits clean up through exits; the idle purge stays off.
+    #[test]
+    fn idle_purge_is_off_once_the_zone_reports_exits() {
+        let mut state = busy_and_quiet();
+        state.process_event(&procexit_event(999, 0, SEC)).unwrap();
+        state.process_event(&quiet_event(100, 2 * SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 60 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 200));
+        assert_eq!(parked_len(&state), 0);
+    }
+
+    #[test]
+    fn idle_timeout_zero_turns_the_purge_off() {
+        let mut state = ThreadState::with_idle_thread_timeout(0);
+        zone_with(
+            &mut state,
+            vec![
+                thread(100, 100, 1, "/bin/busy"),
+                thread(200, 200, 1, "/bin/quiet"),
+            ],
+        );
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 60 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 200));
+    }
+
+    #[test]
+    fn default_idle_timeout_is_five_minutes() {
+        let mut state = ThreadState::default();
+        zone_with(
+            &mut state,
+            vec![
+                thread(100, 100, 1, "/bin/busy"),
+                thread(200, 200, 1, "/bin/quiet"),
+            ],
+        );
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 4 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 200));
+        state
+            .process_event(&quiet_event(100, 6 * 60 * SEC))
+            .unwrap();
+        assert!(!known(&state, 200));
+    }
+
+    #[test]
+    fn parked_threads_are_capped_oldest_first() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        let quiet = MAX_PARKED_THREADS_PER_ZONE as u64 + 10;
+        let mut threads = vec![thread(1, 1, 0, "/sbin/init")];
+        threads.extend((1_000..1_000 + quiet).map(|tid| thread(tid, tid, 0, "/bin/quiet")));
+        zone_with(&mut state, threads);
+
+        state.process_event(&quiet_event(1, SEC)).unwrap();
+        state.process_event(&quiet_event(1, 11 * 60 * SEC)).unwrap();
+        assert_eq!(parked_len(&state), MAX_PARKED_THREADS_PER_ZONE);
+        assert_eq!(table_len(&state), 1);
+    }
+
+    // The case the purge exists for: a busy parent starts short-lived children, the zone
+    // never reports exits, and the table must not grow with every child.
+    #[test]
+    fn table_stays_bounded_with_short_lived_processes_and_no_exits() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        snapshot_with_parent(&mut state);
+
+        // 30 minutes, one child every second, each seen once (its fork) and never again.
+        for (second, child) in (0..30 * 60u64).zip(1_000u64..) {
+            let ts = second * SEC;
+            state
+                .process_event(&fork_child_event(child, 100, child as i64, ts))
+                .unwrap();
+            state.process_event(&quiet_event(100, ts + 1)).unwrap();
+        }
+        // Only about the last 10-11 minutes of children (plus the parent) are in the table.
+        let len = table_len(&state);
+        assert!(len <= 11 * 60 + 5, "table has {len} threads");
+        assert!(known(&state, 100), "the busy parent stays");
+        assert!(parked_len(&state) <= MAX_PARKED_THREADS_PER_ZONE);
+    }
+
+    fn zone_named(state: &mut ThreadState, zone: &str, threads: Vec<ZoneKernelThreadInfo>) {
+        state.init_zone_with_snap(ZoneKernelThreadSnapshotEvent {
+            zone_id: zone.to_string(),
+            thread_info: threads.into_iter().map(|t| (t.tid.unwrap(), t)).collect(),
+            zone_boot_epoch: 0,
+        });
+    }
+
+    fn quiet_event_in(zone: &str, tid: u64, ts: u64) -> ZoneKernelSyscallEvent {
+        let mut event = quiet_event(tid, ts);
+        event.zone_id = zone.to_string();
+        event
+    }
+
+    fn parked_in(state: &ThreadState, zone: &str) -> usize {
+        state
+            .with_zoneinfo(zone, |z| Some(z.parked_threads.len()))
+            .unwrap()
+    }
+
+    /// A zone with init (tid 1, kept busy) and `quiet` idle processes from tid 1000 on,
+    /// swept once after the timeout so the idle ones are parked.
+    fn zone_with_parked(state: &mut ThreadState, zone: &str, quiet: u64) {
+        let mut threads = vec![thread(1, 1, 0, "/sbin/init")];
+        threads.extend((1_000..1_000 + quiet).map(|tid| thread(tid, tid, 0, "/bin/quiet")));
+        zone_named(state, zone, threads);
+        state.process_event(&quiet_event_in(zone, 1, SEC)).unwrap();
+        state
+            .process_event(&quiet_event_in(zone, 1, 11 * 60 * SEC))
+            .unwrap();
+    }
+
+    #[test]
+    fn parked_threads_are_capped_across_zones() {
+        let mut state = ThreadState::with_idle_thread_timeout(600).with_parked_limits(100, 150);
+        zone_with_parked(&mut state, "a", 80);
+        zone_with_parked(&mut state, "b", 80);
+        let (a, b) = (parked_in(&state, "a"), parked_in(&state, "b"));
+        assert_eq!((a, b), (75, 75), "equal zones share the total evenly");
+    }
+
+    #[test]
+    fn total_cap_trims_the_busiest_zones_and_keeps_quiet_ones() {
+        let mut state = ThreadState::with_idle_thread_timeout(600).with_parked_limits(100, 120);
+        zone_with_parked(&mut state, "small", 10);
+        zone_with_parked(&mut state, "big1", 60);
+        zone_with_parked(&mut state, "big2", 90);
+        let small = parked_in(&state, "small");
+        let (big1, big2) = (parked_in(&state, "big1"), parked_in(&state, "big2"));
+        assert_eq!(small, 10, "a zone with few parked threads keeps them all");
+        assert!(small + big1 + big2 <= 120, "{small}+{big1}+{big2}");
+        assert_eq!(big1, 55);
+        assert_eq!(big2, 55);
+    }
+
+    #[test]
+    fn total_cap_drops_unprotected_threads_first() {
+        let mut state = ThreadState::with_idle_thread_timeout(600).with_parked_limits(100, 50);
+        zone_with_parked(&mut state, "a", 40);
+        // Ten minutes later, 40 more idle processes in zone "a" get parked.
+        let later: Vec<ZoneKernelThreadInfo> = (5_000..5_040)
+            .map(|tid| thread(tid, tid, 0, "/bin/later"))
+            .collect();
+        let zone = state.zone_info.get_mut("a").unwrap();
+        zone.seen_threadsnaps
+            .extend(later.into_iter().map(|t| (t.tid.unwrap(), t)));
+        state
+            .process_event(&quiet_event_in("a", 1, 12 * 60 * SEC))
+            .unwrap();
+        state
+            .process_event(&quiet_event_in("a", 1, 23 * 60 * SEC))
+            .unwrap();
+        // Over the total of 50. The 40 old ones came from the snapshot (protected); the later
+        // ones never sent an event or forked (unprotected), so 30 of those go even though
+        // they were parked more recently.
+        let zone = state.zone_info.get("a").unwrap();
+        assert_eq!(zone.parked_threads.len(), 50);
+        let old = zone.parked_threads.keys().filter(|&&t| t < 5_000).count();
+        assert_eq!(old, 40, "protected threads outlast unprotected ones");
+    }
+
+    /// Zone "z": init (1) plus, added after the snapshot, a shell 50 with a child 51, a
+    /// long-running process 60 (events 2 s apart), and 20 short-lived leaves (100..120).
+    /// All but init go idle and are parked with a per-zone cap of `cap`.
+    fn churn_zone(cap: usize) -> ThreadState {
+        let mut state = ThreadState::with_idle_thread_timeout(600).with_parked_limits(cap, 1_000);
+        zone_named(&mut state, "z", vec![thread(1, 1, 0, "/sbin/init")]);
+        let zone = state.zone_info.get_mut("z").unwrap();
+        let mut added = vec![
+            thread(50, 50, 1, "/bin/sh"),
+            thread(51, 51, 50, "/bin/sleep"),
+            thread(60, 60, 1, "/usr/bin/python3"),
+        ];
+        added.extend((100..120).map(|tid| thread(tid, tid, 1, "/bin/true")));
+        zone.seen_threadsnaps
+            .extend(added.into_iter().map(|t| (t.tid.unwrap(), t)));
+        state.process_event(&quiet_event_in("z", 60, SEC)).unwrap();
+        state
+            .process_event(&quiet_event_in("z", 60, 3 * SEC))
+            .unwrap();
+        state
+            .process_event(&quiet_event_in("z", 1, 11 * 60 * SEC))
+            .unwrap();
+        state
+            .process_event(&quiet_event_in("z", 1, 22 * 60 * SEC))
+            .unwrap();
+        state
+    }
+
+    #[test]
+    fn caps_drop_short_lived_leaves_before_parents_and_long_lived_threads() {
+        let state = churn_zone(5);
+        let zone = state.zone_info.get("z").unwrap();
+        assert_eq!(zone.parked_threads.len(), 5);
+        for tid in [50, 60] {
+            let parked = zone.parked_threads.get(&tid);
+            assert!(
+                parked.is_some_and(|p| p.protected),
+                "{tid} kept and protected"
+            );
+        }
+        assert!(
+            !zone.parked_threads.get(&51).is_some_and(|p| p.protected),
+            "a leaf that never forked or ran 1 s is not protected"
+        );
+    }
+
+    #[test]
+    fn a_kept_quiet_shell_comes_back_with_its_context() {
+        let mut state = churn_zone(5);
+        let mut event = quiet_event_in("z", 50, 30 * 60 * SEC);
+        event.event_type = event_codes::PPME_SOCKET_SHUTDOWN_X as u32;
+        state.process_event(&event).unwrap();
+        let tinfo = state.zone_info["z"].seen_threadsnaps.get(&50).unwrap();
+        assert_eq!(tinfo.exe, "/bin/sh");
+    }
+
+    // A thread dropped for good just has no context; nothing in the zone can make the plugin
+    // drop or reconnect the zone's stream.
+    #[test]
+    fn an_event_from_a_dropped_thread_is_not_an_error() {
+        let mut state = churn_zone(5);
+        assert!(!known(&state, 110));
+        assert!(
+            state
+                .process_event(&quiet_event_in("z", 110, 23 * 60 * SEC))
+                .is_ok()
+        );
+    }
+
+    // ---- live-table caps (any zone, with or without exit events) ----
+
+    fn live_in(state: &ThreadState, zone: &str) -> usize {
+        state
+            .with_zoneinfo(zone, |z| Some(z.seen_threadsnaps.len()))
+            .unwrap()
+    }
+
+    /// Zone `zone`: init (1) and a shell 50 that forks `children` children (tids from 1000)
+    /// within a few seconds, so the idle purge has nothing to park. `exits` makes it a zone
+    /// that reports process exits (the purge is then off altogether).
+    fn forking_zone(state: &mut ThreadState, zone: &str, children: u64, exits: bool) {
+        zone_named(
+            state,
+            zone,
+            vec![thread(1, 1, 0, "/sbin/init"), thread(50, 50, 1, "/bin/sh")],
+        );
+        if exits {
+            let mut exit = procexit_event(9_999_999, 1, 0);
+            exit.zone_id = zone.to_string();
+            state.process_event(&exit).unwrap();
+        }
+        for (i, child) in (1_000..1_000 + children).enumerate() {
+            let mut fork = fork_child_event(child, 50, child as i64, SEC + i as u64);
+            fork.zone_id = zone.to_string();
+            state.process_event(&fork).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_fork_storm_cannot_grow_a_zone_past_its_cap() {
+        for exits in [false, true] {
+            let mut state = ThreadState::with_idle_thread_timeout(600).with_live_limits(64, 10_000);
+            forking_zone(&mut state, "z", 1_000, exits);
+            let len = live_in(&state, "z");
+            assert!(len <= 64, "exits={exits}: {len} threads");
+            // The forking shell and init are parents of live threads, so they stay.
+            assert!(state.with_threadinfo("z", &50, |_| Some(())).is_some());
+            assert!(state.with_threadinfo("z", &1, |_| Some(())).is_some());
+            // The newest child is the most recently active, so it is kept.
+            assert!(state.with_threadinfo("z", &1_999, |_| Some(())).is_some());
+        }
+    }
+
+    // The side of the cap a zone can abuse: a flood of short-lived children must push out its
+    // own churn, not an idle shell from the snapshot or a long-lived process started later.
+    #[test]
+    fn a_fork_flood_does_not_push_out_quiet_long_lived_processes() {
+        let mut state = ThreadState::with_idle_thread_timeout(0).with_live_limits(64, 10_000);
+        zone_named(
+            &mut state,
+            "z",
+            vec![thread(1, 1, 0, "/sbin/init"), thread(40, 40, 1, "/bin/sh")],
+        );
+        // 70 starts after the snapshot, runs for 2 s, then goes quiet.
+        let mut fork = fork_child_event(70, 1, 70, SEC);
+        fork.zone_id = "z".to_string();
+        state.process_event(&fork).unwrap();
+        state
+            .process_event(&quiet_event_in("z", 70, 3 * SEC))
+            .unwrap();
+        // Then shell 50 floods: 1,000 children that never do anything else.
+        let mut fork = fork_child_event(50, 1, 50, 4 * SEC);
+        fork.zone_id = "z".to_string();
+        state.process_event(&fork).unwrap();
+        for (i, child) in (1_000..2_000u64).enumerate() {
+            let mut fork = fork_child_event(child, 50, child as i64, 5 * SEC + i as u64);
+            fork.zone_id = "z".to_string();
+            state.process_event(&fork).unwrap();
+        }
+        assert!(live_in(&state, "z") <= 64);
+        for tid in [40, 70] {
+            assert!(
+                state.with_threadinfo("z", &tid, |_| Some(())).is_some(),
+                "{tid} survived the flood"
+            );
+        }
+    }
+
+    #[test]
+    fn the_live_cap_drops_the_least_recently_active_first() {
+        let mut state = ThreadState::with_idle_thread_timeout(0).with_live_limits(16, 10_000);
+        forking_zone(&mut state, "z", 14, false);
+        // Child 1000 sends an event, so it is now more recent than 1001..1013.
+        let mut event = quiet_event_in("z", 1_000, 60 * SEC);
+        event.event_type = event_codes::PPME_SOCKET_SHUTDOWN_X as u32;
+        state.process_event(&event).unwrap();
+        // Two more children push the zone over 16.
+        for child in [2_000, 2_001] {
+            let mut fork = fork_child_event(child, 50, child as i64, 61 * SEC);
+            fork.zone_id = "z".to_string();
+            state.process_event(&fork).unwrap();
+        }
+        assert!(live_in(&state, "z") <= 16);
+        assert!(state.with_threadinfo("z", &1_000, |_| Some(())).is_some());
+        assert!(state.with_threadinfo("z", &1_001, |_| Some(())).is_none());
+    }
+
+    #[test]
+    fn live_threads_are_capped_across_zones_and_a_quiet_zone_keeps_its_own() {
+        let mut state = ThreadState::with_idle_thread_timeout(600).with_live_limits(10_000, 400);
+        forking_zone(&mut state, "quiet", 20, false);
+        forking_zone(&mut state, "storm1", 500, true);
+        forking_zone(&mut state, "storm2", 500, false);
+        let (quiet, s1, s2) = (
+            live_in(&state, "quiet"),
+            live_in(&state, "storm1"),
+            live_in(&state, "storm2"),
+        );
+        assert!(quiet + s1 + s2 <= 400, "{quiet}+{s1}+{s2}");
+        assert_eq!(quiet, 22, "a small zone keeps all its threads");
+    }
+
+    #[test]
+    fn an_oversized_snapshot_is_held_to_the_cap() {
+        let mut state = ThreadState::default().with_live_limits(100, 10_000);
+        let mut threads = vec![thread(1, 1, 0, "/sbin/init")];
+        threads.extend((1_000..3_000).map(|tid| thread(tid, tid, 1, "/bin/sleep")));
+        zone_named(&mut state, "z", threads);
+        assert!(live_in(&state, "z") <= 100);
+        assert!(
+            state.with_threadinfo("z", &1, |_| Some(())).is_some(),
+            "init has children"
+        );
+    }
+
+    #[test]
+    fn fair_level_shares_out_by_count() {
+        assert_eq!(ThreadState::fair_level(vec![80, 80], 150), 75);
+        assert_eq!(ThreadState::fair_level(vec![10, 60, 90], 120), 55);
+        assert_eq!(ThreadState::fair_level(vec![10, 20], 100), 20);
+    }
+
+    #[test]
+    fn default_parked_caps() {
+        let state = ThreadState::default();
+        assert_eq!(state.max_parked_per_zone, 4096);
+        assert_eq!(state.max_parked_total, 32_768);
+        assert_eq!(state.max_live_per_zone, 16_384);
+        assert_eq!(state.max_live_total, 65_536);
+        assert_eq!(state.idle_thread_timeout_ns, 300 * SEC);
     }
 }
